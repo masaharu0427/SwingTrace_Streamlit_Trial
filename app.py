@@ -425,23 +425,105 @@ MOBILE_CHUNK_BYTES = 256 * 1024
 MOBILE_MAX_SECONDS = 60
 MOBILE_MAX_FPS = 60
 MOBILE_MAX_SIDE = 1920
+COMPRESSED_MAX_SIDE = 1280
 
 MOBILE_UPLOAD_HTML = r"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{margin:0;font-family:Arial,'Yu Gothic',sans-serif;color:#eff7f6;color-scheme:dark}*{box-sizing:border-box}.box{padding:12px;background:#172a30;border:1px solid #41616a;border-radius:8px}button{font:inherit;padding:12px;border:1px solid #41616a;border-radius:6px;background:#223a42;color:#eff7f6;cursor:pointer;margin:4px 4px 4px 0}button:disabled{opacity:.45;cursor:default}#send{background:#68e5bd;color:#102821}#name{margin:10px 0;overflow-wrap:anywhere;font-weight:bold}#status{font-size:14px;line-height:1.6;white-space:pre-wrap}progress{width:100%;height:18px;accent-color:#68e5bd}small{display:block;margin:8px 0;color:#bfd2d4;line-height:1.6}
-</style><div class="box" id="root"><button id="choose">① ファイルから__MEDIA__を選ぶ</button><button id="gallery">__GALLERY__</button><input type="file" id="files" hidden><input type="file" id="videos" accept="__ACCEPT__" hidden><div id="name">__MEDIA__はまだ選ばれていません</div><button id="send" disabled>② __MEDIA__を送信</button><progress id="progress" value="0" max="100"></progress><div id="status" role="status">端末内に保存した__MEDIA__を選んでください（__LIMIT__MBまで）</div><small>__MEDIA__名が出たら「② __MEDIA__を送信」を押してください__AFTER_SEND__</small></div><script>
+</style><div class="box" id="root"><button id="choose">① ファイルから__MEDIA__を選ぶ</button><button id="gallery">__GALLERY__</button><input type="file" id="files" hidden><input type="file" id="videos" accept="__ACCEPT__" hidden><div id="name">__MEDIA__はまだ選ばれていません</div><button id="send" disabled>② __SEND_LABEL__</button><progress id="progress" value="0" max="100"></progress><div id="status" role="status">端末内に保存した__MEDIA__を選んでください（__LIMIT__MBまで）</div><small>__MEDIA__名が出たら「② __SEND_LABEL__」を押してください__AFTER_SEND__</small></div><script>
 const $=id=>document.getElementById(id);let file=null,busy=false,args={},pending=null,picker=false;
+__COMPRESS_JS__
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*');}
 function height(){post('streamlit:setFrameHeight',{height:Math.ceil($('root').getBoundingClientRect().height)+8});}
 function status(t){$('status').textContent=t;height();}
 function controls(){for(const id of ['choose','gallery','files','videos'])$(id).disabled=busy;$('send').disabled=busy||!file;}
-for(const [button,input] of [['choose','files'],['gallery','videos']]){$(button).onclick=()=>{picker=true;$(input).value='';$(input).click();};$(input).onchange=()=>{picker=false;const f=$(input).files[0];if(!f)return;file=f;$('name').textContent=f.name+'（'+(f.size/1048576).toFixed(1)+' MB）';$('progress').value=0;if(!f.size||f.size>__LIMIT__*1048576){file=null;status('空の__MEDIA__、または__LIMIT__MBを超える__MEDIA__です。別の__MEDIA__を選んでください。');}else status('__MEDIA__を選択しました。「② __MEDIA__を送信」を押してください。');controls();height();};}
+for(const [button,input] of [['choose','files'],['gallery','videos']]){$(button).onclick=()=>{picker=true;$(input).value='';$(input).click();};$(input).onchange=()=>{picker=false;const f=$(input).files[0];if(!f)return;file=f;$('name').textContent=f.name+'（'+(f.size/1048576).toFixed(1)+' MB）';$('progress').value=0;if(!f.size||f.size>__LIMIT__*1048576){file=null;status('空の__MEDIA__、または__LIMIT__MBを超える__MEDIA__です。別の__MEDIA__を選んでください。');}else status('__MEDIA__を選択しました。「② __SEND_LABEL__」を押してください。');controls();height();};}
 window.addEventListener('focus',()=>{if(picker)setTimeout(()=>{if(picker){picker=false;status('__MEDIA__名がまだ返っていません。「① ファイルから__MEDIA__を選ぶ」で端末内の__MEDIA__を選んでください。');}},2000);});
 function send(value,expected){return new Promise((resolve,reject)=>{let attempts=0;const transmit=()=>{post('streamlit:setComponentValue',{dataType:'json',value});};const timer=setInterval(()=>{if(++attempts>=3){clearInterval(timer);pending=null;reject(Error('応答がありません。アプリを開き直してから、もう一度送信してください。'));}else{status('接続を確認して再送しています…');transmit();}},15000);pending={id:value.id,expected,resolve:()=>{clearInterval(timer);pending=null;resolve();},reject:e=>{clearInterval(timer);pending=null;reject(Error(e));}};transmit();});}
 function read(slice){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(Error('この__MEDIA__を端末から読み出せません。端末内へ保存した__MEDIA__で試してください。'));r.readAsDataURL(slice);});}
-$('send').onclick=async()=>{if(!file||busy)return;const chosen=file,id=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);busy=true;controls();try{status('送信を開始しています…');await send({kind:'begin',id,name:chosen.name,size:chosen.size},0);let seq=0;for(let offset=0;offset<chosen.size;offset+=262144){const end=Math.min(chosen.size,offset+262144),data=await read(chosen.slice(offset,end));status('__MEDIA__を送信中… '+Math.floor(offset/chosen.size*100)+'%');await send({kind:'chunk',id,seq,data},seq+1);seq++;$('progress').value=Math.round(end/chosen.size*100);}status('受信完了__AFTER_SEND__');}catch(e){status(e.message);}finally{busy=false;controls();}};
+$('send').onclick=async()=>{if(!file||busy)return;const id=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);busy=true;controls();try{const chosen=__PREPARE_UPLOAD__;status('送信を開始しています…');await send({kind:'begin',id,name:chosen.name,size:chosen.size},0);let seq=0;for(let offset=0;offset<chosen.size;offset+=262144){const end=Math.min(chosen.size,offset+262144),data=await read(chosen.slice(offset,end));status('__MEDIA__を送信中… '+Math.floor(offset/chosen.size*100)+'%');await send({kind:'chunk',id,seq,data},seq+1);seq++;$('progress').value=Math.round(end/chosen.size*100);}status('受信完了__AFTER_SEND__');}catch(e){status(e.message);}finally{busy=false;controls();}};
 window.addEventListener('message',e=>{if(e.source!==window.parent||e.data.type!=='streamlit:render')return;args=e.data.args||{};if(pending&&args.transfer_id===pending.id){if(args.error)pending.reject(args.error);else if(args.next_seq>=pending.expected)pending.resolve();}if(!file&&args.complete){$('name').textContent='受信済み：'+args.name;$('progress').value=100;status('受信完了__AFTER_SEND__');}height();});
 new ResizeObserver(height).observe($('root'));post('streamlit:componentReady',{apiVersion:1});height();
 </script></html>"""
+
+COMPRESS_VIDEO_JS = r"""
+let prepared;
+
+async function prepareUpload(source) {
+    if (prepared?.source === source) return prepared.video;
+    status('端末で動画を縮小しています… 初回は変換機能を読み込みます。');
+    try {
+        const bytes = await source.arrayBuffer();
+        const output = await compressVideo(bytes);
+        if (output.byteLength >= source.size) {
+            throw Error('この動画は縮小しても容量が小さくなりませんでした。');
+        }
+        if (!output.byteLength || output.byteLength > __LIMIT__ * 1048576) {
+            throw Error('縮小版を送信できません。短い動画を選び直してください。');
+        }
+        const stem = source.name.replace(/\.[^.]+$/, '').slice(0, 240) || 'swing';
+        const video = new File([output], stem + '.mp4', {type: 'video/mp4'});
+        prepared = {source, video};
+        $('name').textContent = source.name + '（' + (source.size / 1048576).toFixed(1) +
+            ' MB → ' + (video.size / 1048576).toFixed(1) + ' MB）';
+        return video;
+    } catch (error) {
+        throw Error(error.message + ' 「通常（PCなど）」または「Android向け（分割送信）」も選べます。');
+    }
+}
+
+async function compressVideo(bytes) {
+    const workerCode = `
+        self.onmessage = async ({data: bytes}) => {
+            try {
+                const core = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core';
+                importScripts(core + '.js');
+                const wasmURL = core + '.wasm';
+                const ffmpeg = await createFFmpegCore({
+                    mainScriptUrlOrBlob: core + '.js#' + btoa(JSON.stringify({wasmURL})),
+                });
+                ffmpeg.FS.writeFile('input', new Uint8Array(bytes), {canOwn: true});
+                const scale = "scale=w='min(__MAX_SIDE__,iw)':h='min(__MAX_SIDE__,ih)':" +
+                    "force_original_aspect_ratio=decrease:force_divisible_by=2," +
+                    "setsar=1,fps='min(source_fps,__MAX_FPS__)'";
+                ffmpeg.setProgress(({progress}) => postMessage({progress}));
+                const result = ffmpeg.exec('-loglevel', 'error', '-threads', '1', '-i', 'input',
+                    '-map', '0:v:0', '-map', '0:a:0?', '-filter_threads', '1', '-vf', scale,
+                    '-t', '__ENCODE_SECONDS__', '-c:v', 'libx264', '-threads:v', '1',
+                    '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'output.mp4');
+                if (result !== 0) throw Error('変換に失敗しました。');
+                const output = ffmpeg.FS.readFile('output.mp4');
+                postMessage({output}, [output.buffer]);
+            } catch {
+                postMessage({failed: true});
+            }
+        };
+    `;
+    const url = URL.createObjectURL(new Blob([workerCode], {type: 'text/javascript'}));
+    let worker, timeout;
+    try {
+        worker = new Worker(url);
+        return await new Promise((resolve, reject) => {
+            timeout = setTimeout(() => reject(Error('縮小に時間がかかっています。')), 180000);
+            worker.onerror = () => reject(Error('端末での縮小を開始できませんでした。'));
+            worker.onmessage = ({data}) => {
+                if (data.failed) reject(Error('端末で動画を縮小できませんでした。'));
+                else if (data.output) resolve(data.output);
+                else if (Number.isFinite(data.progress)) {
+                    const percent = Math.round(Math.max(0, Math.min(1, data.progress)) * 100);
+                    status('端末で動画を縮小中… ' + percent + '%');
+                }
+            };
+            worker.postMessage(bytes, [bytes]);
+        });
+    } finally {
+        clearTimeout(timeout);
+        worker?.terminate();
+        URL.revokeObjectURL(url);
+    }
+}
+"""
+
 
 st.title("SwingTrace クラブヘッド追跡")
 st.caption("スイング動画を選択 → 自動追跡 → MP4を保存")
@@ -521,8 +603,14 @@ class MobileUpload:
 
 
 @st.cache_resource(show_spinner=False)
-def mobile_upload_assets() -> tempfile.TemporaryDirectory:
-    html = (MOBILE_UPLOAD_HTML.replace("__MEDIA__", "動画")
+def mobile_upload_assets(compress: bool) -> tempfile.TemporaryDirectory:
+    html = (MOBILE_UPLOAD_HTML.replace("__COMPRESS_JS__", COMPRESS_VIDEO_JS if compress else "")
+            .replace("__PREPARE_UPLOAD__", "await prepareUpload(file)" if compress else "file")
+            .replace("__SEND_LABEL__", "縮小して送信" if compress else "動画を送信")
+            .replace("__MAX_SIDE__", str(COMPRESSED_MAX_SIDE))
+            .replace("__MAX_FPS__", str(MOBILE_MAX_FPS))
+            .replace("__ENCODE_SECONDS__", str(MOBILE_MAX_SECONDS + 1))
+            .replace("__MEDIA__", "動画")
             .replace("__LIMIT__", str(MAX_UPLOAD_MB))
             .replace("__GALLERY__", "写真・動画から選ぶ")
             .replace("__ACCEPT__", "video/*")
@@ -533,17 +621,24 @@ def mobile_upload_assets() -> tempfile.TemporaryDirectory:
 
 
 mobile_picker = components.declare_component(
-    "swingtrace_mobile_import", path=mobile_upload_assets().name
+    "swingtrace_mobile_import", path=mobile_upload_assets(False).name
 )
 
 
-def mobile_upload() -> MobileUpload | None:
-    state = st.session_state.setdefault("swingtrace_mobile_import", {})
+compressed_picker = components.declare_component(
+    "swingtrace_compressed_import", path=mobile_upload_assets(True).name
+)
+
+
+def mobile_upload(*, compress: bool = False) -> MobileUpload | None:
+    state_key = "swingtrace_compressed_import" if compress else "swingtrace_mobile_import"
+    state = st.session_state.setdefault(state_key, {})
+    picker = compressed_picker if compress else mobile_picker
     complete = "size" in state and state["received"] == state["size"]
-    event = mobile_picker(
+    event = picker(
         transfer_id=state.get("id"), next_seq=state.get("next_seq", -1),
         complete=complete, error=state.get("error"), name=state.get("name", ""),
-        key="swingtrace_mobile_upload_widget", default=None,
+        key=f"{state_key}_widget", default=None,
     )
     if accept_mobile_upload(state, event):
         st.rerun()
@@ -563,19 +658,25 @@ def normalize_mobile(source: Path, output: Path) -> VideoInfo:
         "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", "16",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(output),
     ])
-    with open_video(output) as capture:
+    return inspect_mobile_video(output, MOBILE_MAX_SIDE)
+
+
+def inspect_mobile_video(path: Path, max_side: int) -> VideoInfo:
+    with open_video(path) as capture:
         info = VideoInfo(
             capture.get(cv2.CAP_PROP_FPS), int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
             int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(capture.get(cv2.CAP_PROP_FRAME_COUNT)),
         )
         if info.frames < 1 or not 0 < info.fps <= MOBILE_MAX_FPS or not capture.grab():
             raise RuntimeError("動画の映像やフレーム情報を取得できませんでした。")
+    if min(info.width, info.height) <= 0 or max(info.width, info.height) > max_side:
+        raise RuntimeError("動画の解像度が対応範囲を超えています。")
     if info.frames / info.fps > MOBILE_MAX_SECONDS + 0.05:
         raise RuntimeError(f"動画を{MOBILE_MAX_SECONDS}秒以内に切り出してください。")
     return info
 
 
-def start_job(upload, image_size: int):
+def start_job(upload, image_size: int, *, compressed: bool = False):
     job_dir = tempfile.TemporaryDirectory(prefix="swingtrace-")
     root = Path(job_dir.name)
     suffix = Path(upload.name).suffix.lower()
@@ -592,10 +693,14 @@ def start_job(upload, image_size: int):
                     file.write(data)
         with st.spinner("動画を読み込んでいます…"):
             try:
-                info = (normalize_mobile if mobile else normalize)(input_path, source)
+                if compressed:
+                    info = inspect_mobile_video(input_path, COMPRESSED_MAX_SIDE)
+                    input_path.replace(source)
+                else:
+                    info = (normalize_mobile if mobile else normalize)(input_path, source)
+                    input_path.unlink()
             except RuntimeError as error:
                 raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
-        input_path.unlink()
         with st.spinner("SwingTraceモデルを準備中です。初回は約40MBを取得します…"):
             detector = get_detector()
         progress = st.progress(0, text="クラブヘッドを追跡しています…")
@@ -676,15 +781,23 @@ def apply_review_event() -> None:
 
 with st.container():
     st.subheader("動画を選択")
-    android = "android" in st.context.headers.get("User-Agent", "").lower()
-    method = st.radio("動画の取り込み方法", ("通常（PCなど）", "Android向け（分割送信）"),
-                      index=int(android), horizontal=True)
-    if method == "Android向け（分割送信）":
+    method = st.radio("動画の取り込み方法", ("縮小して送信", "通常（PCなど）", "Android向け（分割送信）"),
+                      horizontal=True)
+    compressed = method == "縮小して送信"
+    if not compressed:
+        st.session_state.pop("swingtrace_compressed_import", None)
+    if method != "Android向け（分割送信）":
+        st.session_state.pop("swingtrace_mobile_import", None)
+    if compressed:
+        st.caption(f"端末内で長辺最大{COMPRESSED_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsに変換し、"
+                   f"縮小版を送信します。動画は{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒までです。"
+                   "軌道付きMP4も縮小版の解像度で保存します。")
+        upload = mobile_upload(compress=True)
+    elif method == "Android向け（分割送信）":
         upload = mobile_upload()
         st.caption(f"上限{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒。"
                    f"解析用の映像は長辺{MOBILE_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsです。")
     else:
-        st.session_state.pop("swingtrace_mobile_import", None)
         upload = st.file_uploader("動画を選択", type=None)
         st.caption(f"上限{MAX_UPLOAD_MB} MB・{MAX_SECONDS}秒・{MAX_FRAMES:,}コマ。"
                    "ファイル名が出ない場合は「Android向け（分割送信）」を選んでください。")
@@ -719,7 +832,7 @@ with st.container():
     loaded = st.session_state.get("job")
     if st.button("自動追跡する", disabled=not upload_ready, type="primary"):
         try:
-            new_job = start_job(upload, image_size)
+            new_job = start_job(upload, image_size, compressed=compressed)
         except Exception as error:
             st.error(f"自動追跡を開始または完了できませんでした。{error}")
         else:
