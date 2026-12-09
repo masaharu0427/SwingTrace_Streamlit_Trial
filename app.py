@@ -949,11 +949,15 @@ if hand_enabled:
         except Exception as error:
             st.error(f"ハンドパスを解析できませんでした。{error}")
     if job.get("hands") is not None:
-        hand_path = build_hand_path(job["hands"], info.fps, info.width, info.height)
+        hand_path = build_hand_path(job["hands"], job["detections"], info.fps, info.width, info.height)
         found = sum(sample.source == "hand" for sample in hand_path)
-        st.caption(f"両手首を検出 {found:,} / {info.frames:,} コマ · 黄色〜橙の線がハンドパスです。")
+        grips = sum(bool(getattr(d, "grips", ())) for d in job["detections"])
+        st.caption(f"手の位置を検出 {found:,} / {info.frames:,} コマ（グリップ検出 {grips:,}）"
+                   " · 黄色〜橙の線がハンドパスです。")
+        if not grips:
+            st.caption("グリップ検出を使うには、もう一度「自動追跡する」を押して解析し直してください。")
         if not found:
-            st.warning("両手首を検出できませんでした。体全体が映る動画でお試しください。")
+            st.warning("手の位置を検出できませんでした。体全体が映る動画でお試しください。")
 shaft_plane = None
 edit_shaft = False
 if shaft_enabled:

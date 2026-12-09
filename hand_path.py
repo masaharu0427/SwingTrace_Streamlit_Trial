@@ -1,21 +1,28 @@
-"""Hand path: the midpoint between the left and right wrists from YOLO11 pose."""
+"""Hand path: the point midway between the left and right hands.
+
+The SwingTrace model detects the grip (both hands together) directly; its box center is the
+primary measurement. Wrists from YOLO11 pose fill frames where the grip is not detected.
+"""
 from __future__ import annotations
 
 from pathlib import Path
 import threading
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
-from scipy.ndimage import gaussian_filter1d
+from scipy.sparse import diags
+from scipy.sparse.linalg import spsolve
 
-from tracking import Sample
+from tracking import Detection, Sample
 
 POSE_MODEL = "yolo11s-pose.pt"  # Downloaded once from the Ultralytics assets release (~20 MB).
 LEFT_WRIST, RIGHT_WRIST = 9, 10
-MIN_WRIST_CONFIDENCE = 0.25
+GRIP_MIN = 0.35
+WRIST_MIN = 0.5
+STRENGTH = 8.0
+FAST_SPEED = 0.3  # image diagonals per second
 
-# One raw observation per frame: (x, y, confidence) or None.
-RawHand = tuple[float, float, float] | None
+# Per frame: (left x, left y, left conf, right x, right y, right conf) or None.
+RawHand = tuple[float, float, float, float, float, float] | None
 
 
 class PoseEstimator:
@@ -39,7 +46,7 @@ class PoseEstimator:
         return [self.pick(result) for result in results]
 
     def pick(self, result) -> RawHand:
-        """Midpoint of both wrists of the golfer (largest person, kept consistent over time)."""
+        """Both wrists of the golfer (largest person, kept consistent over time)."""
         if result.keypoints is None or result.boxes is None or not len(result.boxes):
             return None
         boxes = result.boxes.xyxy.cpu().numpy()
@@ -54,12 +61,8 @@ class PoseEstimator:
             rank -= 2.0 * np.linalg.norm(centers - self.previous, axis=1) / diagonal
         person = int(np.argmax(rank))
         self.previous = centers[person]
-
         left, right = keypoints[person, LEFT_WRIST], keypoints[person, RIGHT_WRIST]
-        confidence = float(min(left[2], right[2]))
-        if confidence < MIN_WRIST_CONFIDENCE:
-            return None
-        return float((left[0] + right[0]) / 2), float((left[1] + right[1]) / 2), confidence
+        return tuple(float(v) for v in (*left[:3], *right[:3]))
 
 
 def analyze_hands(path: Path, info, estimator: PoseEstimator, progress) -> list[RawHand]:
@@ -80,47 +83,101 @@ def analyze_hands(path: Path, info, estimator: PoseEstimator, progress) -> list[
     return hands
 
 
-def build_hand_path(raw: list[RawHand], fps: float, width: int, height: int) -> list[Sample]:
-    """Remove isolated jumps, fill short gaps and smooth the wrist midpoint."""
-    count = len(raw)
+def wrist_candidates(hand: RawHand) -> list[tuple[np.ndarray, float, bool]]:
+    """(point, weight, is_midpoint). A single wrist is used only when the other is hidden."""
+    if hand is None or len(hand) != 6:
+        return []
+    lx, ly, lc, rx, ry, rc = hand
+    if lc >= WRIST_MIN and rc >= WRIST_MIN:
+        return [(np.array([(lx + rx) / 2, (ly + ry) / 2]), 0.45 * min(lc, rc), True)]
+    single = [(np.array([x, y]), 0.15 * c, False) for x, y, c in ((lx, ly, lc), (rx, ry, rc)) if c >= 0.65]
+    return single
+
+
+def smooth(observed: np.ndarray, weights: np.ndarray, fps: float, diagonal: float) -> np.ndarray:
+    """Robust Whittaker smoother whose stiffness drops where the hands move fast.
+
+    Slow phases (address, top) lose the frame-to-frame zigzag of the detections, while the
+    fast downswing keeps its shape instead of being cut short.
+    """
+    count = len(observed)
+    if count < 4:
+        return observed.copy()
+    strength = STRENGTH * max(fps / 30, 0.5) ** 4
+    second = diags([1., -2., 1.], [0, 1, 2], shape=(count - 2, count), format="csc")
+    values = np.nan_to_num(observed)
+    current = weights.copy()
+    stiffness = np.ones(count - 2)
+    fitted = values
+    for step in range(4):
+        penalty = strength * (second.T @ diags(stiffness) @ second)
+        system = penalty + diags(current + 1e-9, format="csc")
+        fitted = spsolve(system, current[:, None] * values)
+        residual = np.linalg.norm(fitted - values, axis=1)
+        current = weights * np.clip(0.012 * diagonal / np.maximum(residual, 1e-6), 0.05, 1.0)
+        if step == 0:
+            speed = np.linalg.norm(np.diff(fitted, axis=0), axis=1) * fps / diagonal
+            speed = np.maximum(speed[:-1], speed[1:])
+            stiffness = 1 / (1 + (speed / FAST_SPEED) ** 2)
+    return fitted
+
+
+def build_hand_path(raw: list[RawHand] | None, detections: list[Detection],
+                    fps: float, width: int, height: int) -> list[Sample]:
+    count = len(detections)
     diagonal = float(np.hypot(width, height))
-    points = np.full((count, 2), np.nan)
-    for i, hand in enumerate(raw):
-        if hand is not None:
-            points[i] = hand[:2]
+    raw = raw if raw is not None and len(raw) == count else [None] * count
 
-    # A single frame where the pose swaps to the wrong arm jumps away from its neighbours.
-    valid = np.flatnonzero(~np.isnan(points[:, 0]))
-    for k in range(1, len(valid) - 1):
-        before, i, after = valid[k - 1:k + 2]
-        if after - before > max(3, round(fps * 0.1)):
-            continue
-        expected = points[before] + (points[after] - points[before]) * (i - before) / (after - before)
-        step = np.linalg.norm(points[after] - points[before])
-        if np.linalg.norm(points[i] - expected) > max(0.05 * diagonal, 1.2 * step):
-            points[i] = np.nan
+    grips: list[list[tuple[np.ndarray, float]]] = [
+        [(np.asarray(point, float), score) for point, score in getattr(d, "grips", ()) if score >= GRIP_MIN]
+        for d in detections
+    ]
+    wrists = [wrist_candidates(hand) for hand in raw]
 
-    valid = np.flatnonzero(~np.isnan(points[:, 0]))
-    detected = set(valid.tolist())
-    if len(valid) < 2:
-        return [Sample(tuple(map(int, np.rint(points[i]))), "hand") if i in detected
-                else Sample(None, "missing", True) for i in range(count)]
+    # The wrist midpoint sits a little below the grip center; shift it by the nearby offset.
+    pairs = [(i, grips[i][0][0] - w[0][0]) for i, w in enumerate(wrists)
+             if grips[i] and w and w[0][2] and np.linalg.norm(grips[i][0][0] - w[0][0]) < 0.08 * diagonal]
+    window = max(3, round(fps * 0.5))
 
-    # Split into runs where gaps are short enough to bridge.
-    max_gap = max(2, round(fps * 0.2))
-    runs = np.split(valid, np.flatnonzero(np.diff(valid) > max_gap + 1) + 1)
-    sigma = float(np.clip(fps / 30, 1.2, 5.0))
+    def offset(i: int) -> np.ndarray:
+        near = [delta for j, delta in pairs if abs(j - i) <= window]
+        return np.median(near, axis=0) if near else np.zeros(2)
+
+    candidates: list[list[tuple[np.ndarray, float]]] = []
+    for i in range(count):
+        options = [(p, 1.6 * min(1.0, s / 0.6)) for p, s in grips[i]]
+        options += [(p + offset(i), w) for p, w, _ in wrists[i]]
+        candidates.append(options)
+
+    # First guess: best candidate per frame; then choose the candidate that agrees with the curve.
+    observed = np.full((count, 2), np.nan)
+    weights = np.zeros(count)
+    for i, options in enumerate(candidates):
+        if options:
+            point, weight = max(options, key=lambda option: option[1])
+            observed[i], weights[i] = point, weight
+    gate = 0.07 * diagonal
+    for _ in range(2):
+        fitted = smooth(observed, weights, fps, diagonal) if weights.any() else observed
+        for i, options in enumerate(candidates):
+            close = [(p, w) for p, w in options if np.linalg.norm(p - fitted[i]) <= gate]
+            if close:
+                observed[i], weights[i] = min(close, key=lambda o: np.linalg.norm(o[0] - fitted[i]) / o[1])
+            else:
+                observed[i], weights[i] = np.nan, 0.0
+
+    known = np.flatnonzero(weights > 0)
     result = [Sample(None, "missing", True) for _ in range(count)]
+    if len(known) < 2:
+        return result
+    fitted = smooth(observed, weights, fps, diagonal)
+    max_gap = max(2, round(fps * 0.25))
+    runs = np.split(known, np.flatnonzero(np.diff(known) > max_gap + 1) + 1)
     for run in runs:
-        if len(run) == 1:
-            result[run[0]] = Sample(tuple(map(int, np.rint(points[run[0]]))), "hand")
+        if len(run) < 3:
             continue
-        frames = np.arange(run[0], run[-1] + 1)
-        filled = PchipInterpolator(run, points[run], axis=0)(frames)
-        if len(frames) >= 5:
-            filled = gaussian_filter1d(filled, sigma, axis=0, mode="nearest")
-        filled = np.rint(np.clip(filled, [0, 0], [width - 1, height - 1])).astype(int)
-        for i, point in zip(frames, filled):
-            source = "hand" if i in detected else "interpolated"
+        for i in range(run[0], run[-1] + 1):
+            point = np.rint(np.clip(fitted[i], [0, 0], [width - 1, height - 1])).astype(int)
+            source = "hand" if weights[i] > 0 else "interpolated"
             result[i] = Sample(tuple(map(int, point)), source, source != "hand")
     return result

@@ -31,6 +31,7 @@ class Detection:
     shaft_tip: Point | None = None
     heads: tuple[tuple[Point, float], ...] = ()
     shafts: tuple[Box, ...] = ()
+    grips: tuple[tuple[Point, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ class Detector:
                 elif int(label) == HANDS and score >= 0.28:
                     hands.append((center, score))
             tip = shaft_tip(shafts, hands, float(np.hypot(*result.orig_shape)))
-            detections.append(make_detection(heads, tip, tuple(box for box, _ in shafts)))
+            detections.append(make_detection(heads, tip, tuple(box for box, _ in shafts), hands))
         return detections
 
     def predict(self, frames: list[np.ndarray], image_size: int) -> list[Detection]:
@@ -128,7 +129,8 @@ class Detector:
                     radius = 0.10 * float(np.hypot(width, height))
                     heads += tuple((point, score) for point, score in zoomed.heads
                                    if distance(point, tip) <= radius)
-                base[i] = make_detection(heads, tip, detected.shafts + secondary.shafts)
+                base[i] = make_detection(heads, tip, detected.shafts + secondary.shafts,
+                                         detected.grips + secondary.grips)
         return base
 
 
@@ -161,10 +163,11 @@ def shaft_tip(shafts, hands, diagonal: float) -> Point | None:
     return best
 
 
-def make_detection(heads, tip: Point | None, shafts: tuple[Box, ...] = ()) -> Detection:
+def make_detection(heads, tip: Point | None, shafts: tuple[Box, ...] = (), grips=()) -> Detection:
     candidates = tuple(sorted(heads, key=lambda hit: hit[1], reverse=True)[:8])
     point, score = candidates[0] if candidates else (None, 0.0)
-    return Detection(point, score, tip, candidates, shafts)
+    grips = tuple(sorted(grips, key=lambda hit: hit[1], reverse=True)[:4])
+    return Detection(point, score, tip, candidates, shafts, grips)
 
 
 def estimate_path(
