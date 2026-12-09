@@ -33,6 +33,7 @@ class TrailStyle:
 
 
 DEFAULT_TRAIL_STYLE = TrailStyle()
+DEFAULT_HAND_STYLE = TrailStyle("#FFE14D", "#FF9A1F", 4)
 SHAFT_EXTENSION = 2.2
 
 
@@ -165,13 +166,28 @@ class Trail:
         cv2.circle(frame, sample.point, radius, color, 2, cv2.LINE_AA)
 
 
+def hand_trail_for(hand_path: list[Sample], width: int, height: int, split: int | None,
+                   style: TrailStyle) -> Trail | None:
+    last = next((i for i in reversed(range(len(hand_path))) if hand_path[i].point is not None), None)
+    return None if last is None else Trail(hand_path, width, height, split, last, style)
+
+
 def preview_jpeg(source: Path, path: list[Sample], index: int, show_trail: bool,
                  *, split: int | None, end: int, review_sample: Sample,
-                 style: TrailStyle = DEFAULT_TRAIL_STYLE, shaft_plane: ShaftPlane | None = None) -> bytes:
+                 style: TrailStyle = DEFAULT_TRAIL_STYLE, shaft_plane: ShaftPlane | None = None,
+                 hand_path: list[Sample] | None = None,
+                 hand_style: TrailStyle = DEFAULT_HAND_STYLE) -> bytes:
     frame = read_frame(source, index)
     if shaft_plane is not None:
         shaft_plane.draw(frame, index)
     height, width = frame.shape[:2]
+    if hand_path is not None:
+        hand_trail = hand_trail_for(hand_path, width, height, split, hand_style)
+        if hand_trail is not None:
+            if show_trail:
+                for i in range(1, min(index, hand_trail.end) + 1):
+                    hand_trail.extend(i)
+            hand_trail.composite(frame, hand_path[index], index)
     trail = Trail(path, width, height, split, end, style)
     if show_trail:
         for i in range(1, min(index, end) + 1):
@@ -189,10 +205,14 @@ def preview_jpeg(source: Path, path: list[Sample], index: int, show_trail: bool,
 
 def export_video(source: Path, info: VideoInfo, path: list[Sample], target: Path, progress,
                  *, split: int | None, end: int, style: TrailStyle = DEFAULT_TRAIL_STYLE,
-                 shaft_plane: ShaftPlane | None = None) -> None:
+                 shaft_plane: ShaftPlane | None = None, hand_path: list[Sample] | None = None,
+                 hand_style: TrailStyle = DEFAULT_HAND_STYLE) -> None:
     if len(path) != info.frames or not any(sample.point is not None for sample in path[:end + 1]):
         raise RuntimeError("保存できる軌道がありません。")
     trail = Trail(path, info.width, info.height, split, end, style)
+    hand_trail = None
+    if hand_path is not None and len(hand_path) == info.frames:
+        hand_trail = hand_trail_for(hand_path, info.width, info.height, split, hand_style)
     temporary = target.with_name("exporting.mp4")
     command = ffmpeg() + [
         "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{info.width}x{info.height}",
@@ -212,6 +232,9 @@ def export_video(source: Path, info: VideoInfo, path: list[Sample], target: Path
                             raise RuntimeError("出力中に動画のコマを読み取れませんでした。")
                         if shaft_plane is not None:
                             shaft_plane.draw(frame, index)
+                        if hand_trail is not None:
+                            hand_trail.extend(index)
+                            hand_trail.composite(frame, hand_path[index], index)
                         trail.extend(index)
                         trail.composite(frame, sample, index)
                         encoder.stdin.write(frame.tobytes())
