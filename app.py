@@ -1000,7 +1000,8 @@ if info.frames > 1:
 if end < 0 and has_tracking:
     st.info("ヘッドが体に隠れる位置を特定できませんでした。フォローまで補間してMP4を作成するか、プレビューで終了コマを選べます。")
     st.button("フォローまで補間してMP4を作成", on_click=request_follow_export, width="stretch")
-if st.button("このコマで描画終了", width="stretch"):
+if st.button("このコマで描画終了", width="stretch", disabled=index == 0,
+             help="1コマ目では設定できません。ヘッドが隠れる直前のコマまで進めてから押してください。"):
     job[end_key] = index
     invalidate_export(job)
     job["auto_export_pending"] = auto_export
