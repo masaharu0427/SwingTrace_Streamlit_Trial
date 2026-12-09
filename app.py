@@ -13,10 +13,11 @@ import cv2
 import streamlit as st
 import streamlit.components.v1 as components
 
+from hand_path import PoseEstimator, analyze_hands, build_hand_path
 from tracking import Detector, estimate_path
 from trajectory import estimate_timing, render_trajectory
 from video_io import (
-    DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
+    DEFAULT_HAND_STYLE, DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
     VideoInfo, analyze, export_video, normalize, open_video, preview_jpeg, run_ffmpeg,
 )
 
@@ -543,6 +544,24 @@ def get_detector() -> Detector:
     return Detector()
 
 
+@st.cache_resource(show_spinner=False)
+def get_pose_estimator() -> PoseEstimator:
+    return PoseEstimator()
+
+
+def run_hand_analysis(source: Path, info: VideoInfo):
+    with st.spinner("姿勢推定モデルを準備中です。初回は約20MBを取得します…"):
+        estimator = get_pose_estimator()
+    progress = st.progress(0, text="両手首を追跡しています…")
+    try:
+        return analyze_hands(
+            source, info, estimator,
+            lambda done, total: progress.progress(done / total, text=f"ハンドパス解析中 · {done:,} / {total:,} コマ"),
+        )
+    finally:
+        progress.empty()
+
+
 def upload_error(upload) -> str | None:
     if upload.size == 0:
         return "動画が空です。端末に保存した動画を選び直してください。"
@@ -676,7 +695,7 @@ def inspect_mobile_video(path: Path, max_side: int) -> VideoInfo:
     return info
 
 
-def start_job(upload, image_size: int, *, compressed: bool = False):
+def start_job(upload, image_size: int, *, compressed: bool = False, with_hands: bool = False):
     job_dir = tempfile.TemporaryDirectory(prefix="swingtrace-")
     root = Path(job_dir.name)
     suffix = Path(upload.name).suffix.lower()
@@ -711,12 +730,13 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
             )
         finally:
             progress.empty()
+        hands = run_hand_analysis(source, info) if with_hands else None
     except Exception:
         job_dir.cleanup()
         raise
     return {
         "id": uuid4().hex, "temp": job_dir, "source": source, "info": info,
-        "detections": detections, "image_size": image_size,
+        "detections": detections, "image_size": image_size, "hands": hands,
         "split": None, "end": None, "export": None,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4",
     }
@@ -743,6 +763,12 @@ def change_shaft_plane(job, start: int | None = None) -> None:
     if job["export"] is not None:
         invalidate_export(job)
         job["shaft_changed"] = True
+
+
+def change_hand_path(job) -> None:
+    if job["export"] is not None:
+        invalidate_export(job)
+        job["hand_changed"] = True
 
 
 def apply_review_event() -> None:
@@ -826,13 +852,19 @@ with st.container():
         after_color = colors[1].color_picker("切り替え後の色", DEFAULT_TRAIL_STYLE.after)
         thickness = st.slider("線の太さ（短辺1080px換算）", 1, 16, DEFAULT_TRAIL_STYLE.thickness,
                               format="%d px")
+        hand_colors = st.columns(2)
+        hand_before = hand_colors[0].color_picker("ハンドパス（切り替え前）", DEFAULT_HAND_STYLE.before)
+        hand_after = hand_colors[1].color_picker("ハンドパス（切り替え後）", DEFAULT_HAND_STYLE.after)
     style = TrailStyle(before_color, after_color, thickness)
-    style_key = (style.before, style.after, style.thickness)
+    hand_style = TrailStyle(hand_before, hand_after, max(1, thickness - 1))
+    style_key = (style.before, style.after, style.thickness, hand_style.before, hand_style.after)
+    with_hands = st.checkbox("ハンドパス（右手と左手の中間点）も解析する", value=True,
+                             help="姿勢推定で左右の手首を検出し、その中間点の軌道を描きます。解析時間が少し延びます。")
     auto_export = st.checkbox("解析後に軌道付きMP4も自動で作成", value=True)
     loaded = st.session_state.get("job")
     if st.button("自動追跡する", disabled=not upload_ready, type="primary"):
         try:
-            new_job = start_job(upload, image_size, compressed=compressed)
+            new_job = start_job(upload, image_size, compressed=compressed, with_hands=with_hands)
         except Exception as error:
             st.error(f"自動追跡を開始または完了できませんでした。{error}")
         else:
@@ -840,6 +872,8 @@ with st.container():
                 loaded["temp"].cleanup()
                 st.session_state.pop(f"frame_{loaded['id']}", None)
                 st.session_state.pop(f"shaft_enabled_{loaded['id']}", None)
+                st.session_state.pop(f"hand_enabled_{loaded['id']}", None)
+            st.session_state[f"hand_enabled_{new_job['id']}"] = with_hands
             new_job["auto_export_pending"] = auto_export
             new_job["drawing_scope"] = scope
             new_job["trail_style"] = style_key
@@ -905,6 +939,21 @@ if show_trail and end < 0 and has_tracking:
     st.caption("描画終了点を設定するまでは、確認画像に検出済みの軌道を表示します。")
 shaft_enabled = st.checkbox("シャフトプレーンを表示（P1〜最後）", key=f"shaft_enabled_{job['id']}",
                             on_change=change_shaft_plane, args=(job,))
+hand_enabled = st.checkbox("ハンドパスを表示（右手と左手の中間点）", key=f"hand_enabled_{job['id']}",
+                           on_change=change_hand_path, args=(job,))
+hand_path = None
+if hand_enabled:
+    if job.get("hands") is None:
+        try:
+            job["hands"] = run_hand_analysis(job["source"], info)
+        except Exception as error:
+            st.error(f"ハンドパスを解析できませんでした。{error}")
+    if job.get("hands") is not None:
+        hand_path = build_hand_path(job["hands"], info.fps, info.width, info.height)
+        found = sum(sample.source == "hand" for sample in hand_path)
+        st.caption(f"両手首を検出 {found:,} / {info.frames:,} コマ · 黄色〜橙の線がハンドパスです。")
+        if not found:
+            st.warning("両手首を検出できませんでした。体全体が映る動画でお試しください。")
 shaft_plane = None
 edit_shaft = False
 if shaft_enabled:
@@ -922,7 +971,8 @@ preview_style = TrailStyle(style.before, style.after, style.thickness + 4)
 try:
     jpeg = preview_jpeg(job["source"], preview_path, index, show_trail,
                         split=split, end=preview_end, review_sample=review_sample, style=preview_style,
-                        shaft_plane=None if edit_shaft else shaft_plane)
+                        shaft_plane=None if edit_shaft else shaft_plane, hand_path=hand_path,
+                        hand_style=TrailStyle(hand_style.before, hand_style.after, hand_style.thickness + 4))
 except RuntimeError as error:
     st.error(str(error))
 else:
@@ -1004,10 +1054,12 @@ if can_export and (auto_requested or requested or follow_requested):
             job["source"], info, render_path, target,
             lambda done, total: progress.progress(done / total, text=f"MP4作成中 · {done:,} / {total:,} コマ"),
             split=split, end=end, style=style, shaft_plane=shaft_plane,
+            hand_path=hand_path, hand_style=hand_style,
         )
         job["export"] = target
         job.pop("style_changed", None)
         job.pop("shaft_changed", None)
+        job.pop("hand_changed", None)
     except Exception as error:
         st.error(f"MP4を作成できませんでした。{error}")
     finally:
@@ -1016,6 +1068,8 @@ if job.get("style_changed") and job["export"] is None:
     st.caption("現在の色と太さで保存するには「軌道付きMP4を作成」を押してください。")
 if job.get("shaft_changed") and job["export"] is None:
     st.caption("シャフトプレーンの設定を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
+if job.get("hand_changed") and job["export"] is None:
+    st.caption("ハンドパスの表示を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
 if job["export"] is not None:
     st.video(str(job["export"]), format="video/mp4")
     with job["export"].open("rb") as finished:
