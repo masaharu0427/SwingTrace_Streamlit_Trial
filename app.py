@@ -949,7 +949,8 @@ if hand_enabled:
         except Exception as error:
             st.error(f"ハンドパスを解析できませんでした。{error}")
     if job.get("hands") is not None:
-        hand_path = build_hand_path(job["hands"], job["detections"], info.fps, info.width, info.height)
+        hand_path = build_hand_path(job["hands"], job["detections"], info.fps, info.width, info.height,
+                                    top=suggestion.split)
         found = sum(sample.source == "hand" for sample in hand_path)
         grips = sum(bool(getattr(d, "grips", ())) for d in job["detections"])
         st.caption(f"手の位置を検出 {found:,} / {info.frames:,} コマ（グリップ検出 {grips:,}）"

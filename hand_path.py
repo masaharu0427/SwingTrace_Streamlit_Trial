@@ -19,6 +19,7 @@ LEFT_WRIST, RIGHT_WRIST = 9, 10
 GRIP_MIN = 0.35
 WRIST_MIN = 0.5
 STRENGTH = 8.0
+SMOOTH_ARC = 1.0
 FAST_SPEED = 0.3  # image diagonals per second
 
 # Per frame: (left x, left y, left conf, right x, right y, right conf) or None.
@@ -94,7 +95,9 @@ def wrist_candidates(hand: RawHand) -> list[tuple[np.ndarray, float, bool]]:
     return single
 
 
-def smooth(observed: np.ndarray, weights: np.ndarray, fps: float, diagonal: float) -> np.ndarray:
+def smooth(observed: np.ndarray, weights: np.ndarray, fps: float, diagonal: float,
+           *, strength_scale: float = 1.0, adaptive: bool = True,
+           breaks: tuple[int, ...] = ()) -> np.ndarray:
     """Robust Whittaker smoother whose stiffness drops where the hands move fast.
 
     Slow phases (address, top) lose the frame-to-frame zigzag of the detections, while the
@@ -103,19 +106,24 @@ def smooth(observed: np.ndarray, weights: np.ndarray, fps: float, diagonal: floa
     count = len(observed)
     if count < 4:
         return observed.copy()
-    strength = STRENGTH * max(fps / 30, 0.5) ** 4
+    strength = STRENGTH * strength_scale * max(fps / 30, 0.5) ** 4
     second = diags([1., -2., 1.], [0, 1, 2], shape=(count - 2, count), format="csc")
+    # A break lets the curve turn sharply there (the top of the swing).
+    cut = np.ones(count - 2)
+    for frame in breaks:
+        if 1 <= frame < count - 1:
+            cut[frame - 1] = 0
     values = np.nan_to_num(observed)
     current = weights.copy()
     stiffness = np.ones(count - 2)
     fitted = values
     for step in range(4):
-        penalty = strength * (second.T @ diags(stiffness) @ second)
+        penalty = strength * (second.T @ diags(stiffness * cut) @ second)
         system = penalty + diags(current + 1e-9, format="csc")
         fitted = spsolve(system, current[:, None] * values)
         residual = np.linalg.norm(fitted - values, axis=1)
         current = weights * np.clip(0.012 * diagonal / np.maximum(residual, 1e-6), 0.05, 1.0)
-        if step == 0:
+        if step == 0 and adaptive:
             speed = np.linalg.norm(np.diff(fitted, axis=0), axis=1) * fps / diagonal
             speed = np.maximum(speed[:-1], speed[1:])
             stiffness = 1 / (1 + (speed / FAST_SPEED) ** 2)
@@ -123,7 +131,7 @@ def smooth(observed: np.ndarray, weights: np.ndarray, fps: float, diagonal: floa
 
 
 def build_hand_path(raw: list[RawHand] | None, detections: list[Detection],
-                    fps: float, width: int, height: int) -> list[Sample]:
+                    fps: float, width: int, height: int, top: int | None = None) -> list[Sample]:
     count = len(detections)
     diagonal = float(np.hypot(width, height))
     raw = raw if raw is not None and len(raw) == count else [None] * count
@@ -170,7 +178,14 @@ def build_hand_path(raw: list[RawHand] | None, detections: list[Detection],
     result = [Sample(None, "missing", True) for _ in range(count)]
     if len(known) < 2:
         return result
-    fitted = smooth(observed, weights, fps, diagonal)
+    # Final curve: one clean arc for the backswing and one for the downswing, joined at the top.
+    if top is None or not 2 <= top < count - 2:
+        fitted_rough = smooth(observed, weights, fps, diagonal)
+        start = int(known[0])
+        stop = start + max(3, round((int(known[-1]) - start) * 0.6))
+        top = start + int(np.argmin(fitted_rough[start:stop + 1, 1]))
+    fitted = smooth(observed, weights, fps, diagonal, strength_scale=SMOOTH_ARC,
+                    breaks=(top,))
     max_gap = max(2, round(fps * 0.25))
     runs = np.split(known, np.flatnonzero(np.diff(known) > max_gap + 1) + 1)
     for run in runs:
