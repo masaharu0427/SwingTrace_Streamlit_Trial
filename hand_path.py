@@ -196,3 +196,22 @@ def build_hand_path(raw: list[RawHand] | None, detections: list[Detection],
             source = "hand" if weights[i] > 0 else "interpolated"
             result[i] = Sample(tuple(map(int, point)), source, source != "hand")
     return result
+
+
+def cut_after_impact(path: list[Sample], top: int | None, fps: float) -> list[Sample]:
+    """Stop shortly after impact (lowest hand position after the top).
+
+    After impact the arms cross and the hands go behind the body, so the follow-through is
+    the least reliable part of the hand path.
+    """
+    points = [(i, sample.point[1]) for i, sample in enumerate(path) if sample.point is not None]
+    if not points:
+        return path
+    if top is None or top < points[0][0]:
+        top = min(points[:max(1, round(len(points) * 0.6))], key=lambda item: item[1])[0]
+    window = [item for item in points if top < item[0] <= top + round(fps * 0.8)]
+    if not window:
+        return path
+    impact = max(window, key=lambda item: item[1])[0]
+    stop = impact + max(1, round(fps * 0.1))
+    return [sample if i <= stop else Sample(None, "excluded") for i, sample in enumerate(path)]

@@ -13,7 +13,7 @@ import cv2
 import streamlit as st
 import streamlit.components.v1 as components
 
-from hand_path import PoseEstimator, analyze_hands, build_hand_path
+from hand_path import PoseEstimator, analyze_hands, build_hand_path, cut_after_impact
 from tracking import Detector, estimate_path
 from trajectory import estimate_timing, render_trajectory
 from video_io import (
@@ -873,6 +873,7 @@ with st.container():
                 st.session_state.pop(f"frame_{loaded['id']}", None)
                 st.session_state.pop(f"shaft_enabled_{loaded['id']}", None)
                 st.session_state.pop(f"hand_enabled_{loaded['id']}", None)
+                st.session_state.pop(f"hand_scope_{loaded['id']}", None)
             st.session_state[f"hand_enabled_{new_job['id']}"] = with_hands
             new_job["auto_export_pending"] = auto_export
             new_job["drawing_scope"] = scope
@@ -951,7 +952,13 @@ if hand_enabled:
     if job.get("hands") is not None:
         hand_path = build_hand_path(job["hands"], job["detections"], info.fps, info.width, info.height,
                                     top=suggestion.split)
+        hand_scope = st.radio("ハンドパスの描画範囲", ("impact", "finish"), horizontal=True,
+                              key=f"hand_scope_{job['id']}", on_change=change_hand_path, args=(job,),
+                              format_func=lambda value: {"impact": "インパクトの少し後まで",
+                                                         "finish": "フィニッシュまで"}[value])
         found = sum(sample.source == "hand" for sample in hand_path)
+        if hand_scope == "impact":
+            hand_path = cut_after_impact(hand_path, suggestion.split, info.fps)
         grips = sum(bool(getattr(d, "grips", ())) for d in job["detections"])
         st.caption(f"手の位置を検出 {found:,} / {info.frames:,} コマ（グリップ検出 {grips:,}）"
                    " · 黄色〜橙の線がハンドパスです。")
